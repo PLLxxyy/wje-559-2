@@ -1,14 +1,22 @@
 import { ForbiddenException, Injectable, NotFoundException } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
-import { FindOptionsWhere, Repository } from 'typeorm';
-import { Priority, TicketStatus, UserRole } from '../constants/enums';
+import { FindOptionsWhere, In, Repository } from 'typeorm';
+import { GridWorkerStatus, Priority, TicketStatus, UserRole } from '../constants/enums';
 import { ComplaintComment } from '../models/complaint-comment.entity';
 import { ComplaintLog } from '../models/complaint-log.entity';
 import { Complaint } from '../models/complaint.entity';
+import { GridWorker } from '../models/grid-worker.entity';
 import { RequestUser } from '../types/request-with-user';
 import { generateTicketNo } from '../utils/id-generator';
 import { pageResult, parsePagination } from '../utils/pagination';
 import { BusinessException } from '../middlewares/error-handler.middleware';
+
+const ACTIVE_STATUSES: TicketStatus[] = [
+  TicketStatus.ASSIGNED,
+  TicketStatus.IN_PROGRESS,
+  TicketStatus.PENDING_REVIEW,
+  TicketStatus.REOPENED,
+];
 
 const ALLOWED_TRANSITIONS: Record<TicketStatus, TicketStatus[]> = {
   [TicketStatus.SUBMITTED]: [TicketStatus.ASSIGNED, TicketStatus.REOPENED],
@@ -26,6 +34,7 @@ export class ComplaintsService {
     @InjectRepository(Complaint) private readonly complaints: Repository<Complaint>,
     @InjectRepository(ComplaintLog) private readonly logs: Repository<ComplaintLog>,
     @InjectRepository(ComplaintComment) private readonly comments: Repository<ComplaintComment>,
+    @InjectRepository(GridWorker) private readonly gridWorkers: Repository<GridWorker>,
   ) {}
 
   async create(user: RequestUser, body: Partial<Complaint>) {
@@ -63,8 +72,23 @@ export class ComplaintsService {
     return complaint;
   }
 
-  assign(user: RequestUser, id: number, body: { handlerId: number; assignedDeptId: number; comment?: string }) {
-    return this.transition(user, id, TicketStatus.ASSIGNED, body.comment || '分派工单', { handlerId: body.handlerId, assignedDeptId: body.assignedDeptId });
+  async assign(user: RequestUser, id: number, body: { handlerId: number; assignedDeptId: number; comment?: string }) {
+    const targetWorker = await this.gridWorkers.findOne({ where: { userId: body.handlerId } });
+    let finalHandlerId = body.handlerId;
+    let assignComment = body.comment || '分派工单';
+
+    if (targetWorker) {
+      const activeCount = await this.countActiveTickets(body.handlerId);
+      if (activeCount >= targetWorker.maxTickets) {
+        const alternateWorker = await this.findAvailableWorker(targetWorker.areaCode, body.handlerId);
+        if (alternateWorker) {
+          finalHandlerId = alternateWorker.userId;
+          assignComment = `${targetWorker.name}在办数量已达上限(${activeCount}/${targetWorker.maxTickets})，自动转派给${alternateWorker.name}`;
+        }
+      }
+    }
+
+    return this.transition(user, id, TicketStatus.ASSIGNED, assignComment, { handlerId: finalHandlerId, assignedDeptId: body.assignedDeptId });
   }
 
   process(user: RequestUser, id: number, body: { comment?: string }) {
@@ -132,5 +156,26 @@ export class ComplaintsService {
     if (user.role === UserRole.RESIDENT && complaint.reporterId !== user.id) throw new ForbiddenException('Out of data scope');
     if (user.role === UserRole.GRID_WORKER && complaint.handlerId !== user.id) throw new ForbiddenException('Out of data scope');
     if (user.role === UserRole.DEPT_ADMIN && complaint.assignedDeptId !== user.departmentId && complaint.status !== TicketStatus.SUBMITTED) throw new ForbiddenException('Out of data scope');
+  }
+
+  private countActiveTickets(handlerId: number): Promise<number> {
+    return this.complaints.count({ where: { handlerId, status: In(ACTIVE_STATUSES) } });
+  }
+
+  private async findAvailableWorker(areaCode: string, excludeUserId: number): Promise<GridWorker | null> {
+    const workers = await this.gridWorkers.find({
+      where: { areaCode, status: GridWorkerStatus.ACTIVE },
+      order: { currentTickets: 'ASC', id: 'ASC' },
+    });
+
+    for (const worker of workers) {
+      if (worker.userId === excludeUserId) continue;
+      const activeCount = await this.countActiveTickets(worker.userId);
+      if (activeCount < worker.maxTickets) {
+        return worker;
+      }
+    }
+
+    return null;
   }
 }
