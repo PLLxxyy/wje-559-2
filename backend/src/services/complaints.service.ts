@@ -84,6 +84,11 @@ export class ComplaintsService {
         if (alternateWorker) {
           finalHandlerId = alternateWorker.userId;
           assignComment = `${targetWorker.name}在办数量已达上限(${activeCount}/${targetWorker.maxTickets})，自动转派给${alternateWorker.name}`;
+        } else {
+          throw new BusinessException(
+            `${targetWorker.name}在办数量已达上限(${activeCount}/${targetWorker.maxTickets})，且${targetWorker.gridArea}无其他空闲网格员可分派`,
+            'GRID_WORKER_OVERLOAD',
+          );
         }
       }
     }
